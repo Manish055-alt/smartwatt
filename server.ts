@@ -1217,8 +1217,8 @@ app.get('/api/rooms/:room_id/analytics', requireAuth, (req: AuthenticatedRequest
     const prevCutoff = new Date(Date.now() - 28 * 24 * 3600 * 1000).toISOString();
     series = db
       .prepare(
-        `SELECT strftime('%b %d', recorded_at) as label,
-                ROUND(SUM(energy_kwh), 4) as kwh,
+        `SELECT strftime('%Y-%m-%d', recorded_at) as label,
+                ROUND(SUM(energy_kwh), 6) as kwh,
                 ROUND(AVG(power_watts), 2) as avg_power_w,
                 ROUND(MAX(power_watts), 2) as peak_power_w
          FROM energy_readings
@@ -1821,23 +1821,42 @@ const liveEsp32State: LiveEsp32Telemetry = {
   updatedAt: null,
 };
 
+let lastTelemetryPersistMs: number | null = null;
+
 function syncPrimaryDeviceRelay(relayOn: boolean, nowIso: string): void {
+  const dev = db
+    .prepare(`SELECT device_id, room_id FROM devices WHERE is_active = 1 ORDER BY relay_channel ASC LIMIT 1`)
+    .get() as { device_id: string; room_id: number } | undefined;
+
+  if (!dev) return;
+
+  const command = relayOn ? 'ON' : 'OFF';
+  db.prepare(`UPDATE devices SET current_status = ?, last_seen = ? WHERE device_id = ?`).run(
+    command,
+    nowIso,
+    dev.device_id
+  );
+
   db.prepare(
-    `UPDATE devices
-     SET current_status = ?, last_seen = ?
-     WHERE device_id = (SELECT device_id FROM devices WHERE is_active = 1 ORDER BY relay_channel ASC LIMIT 1)`
-  ).run(relayOn ? 'ON' : 'OFF', nowIso);
+    `INSERT INTO appliance_controls (
+      device_id, room_id, command, requested_by, execution_mode, command_status, requested_at, executed_at, response_ms
+    ) VALUES (?, ?, ?, 'admin', 'HARDWARE', 'CONFIRMED', ?, ?, 25)`
+  ).run(dev.device_id, dev.room_id, command, nowIso, nowIso);
 }
 
-// ESP32 Telemetry Push Endpoint (no auto-shutoff on alert)
+// ESP32 Telemetry Push Endpoint (no auto-shutoff on alert; persists to SQLite for graphs, analytics, reports, and anomalies)
 app.post('/api/telemetry', (req: Request, res: Response) => {
   const body = (req.body || {}) as Record<string, unknown>;
   const nowIso = toIsoNow();
+  const nowMs = Date.now();
 
   const rawVoltage = body.voltageV ?? body.voltage;
   const rawCurrent = body.currentA ?? body.current;
   const rawPower = body.powerW ?? body.power;
   const rawThreshold = body.thresholdW;
+  const rawPf = body.power_factor ?? body.powerFactor;
+  const rawFreq = body.frequency_hz ?? body.frequencyHz;
+  const rawEnergy = body.energy_kwh ?? body.energyKwh;
 
   if (typeof body.relayOn === 'boolean') {
     liveEsp32State.relayOn = body.relayOn;
@@ -1868,9 +1887,147 @@ app.post('/api/telemetry', (req: Request, res: Response) => {
 
   liveEsp32State.updatedAt = nowIso;
 
+  // Persist reading into SQLite energy_readings (HARDWARE) for graphs, analytics, and reports
+  const targetDeviceId = String(body.device_id || '').trim();
+  const dev = (
+    targetDeviceId
+      ? db
+          .prepare(
+            `SELECT d.device_id, d.room_id, d.rated_wattage, d.current_status, r.room_number
+             FROM devices d JOIN rooms r ON r.id = d.room_id
+             WHERE d.device_id = ? AND d.is_active = 1`
+          )
+          .get(targetDeviceId)
+      : db
+          .prepare(
+            `SELECT d.device_id, d.room_id, d.rated_wattage, d.current_status, r.room_number
+             FROM devices d JOIN rooms r ON r.id = d.room_id
+             WHERE d.is_active = 1
+             ORDER BY d.relay_channel ASC LIMIT 1`
+          )
+          .get()
+  ) as
+    | {
+        device_id: string;
+        room_id: number;
+        rated_wattage: number;
+        current_status: 'ON' | 'OFF';
+        room_number: string;
+      }
+    | undefined;
+
+  if (dev) {
+    const voltage = Number(liveEsp32State.voltageV.toFixed(2));
+    const currentAmp = Number(liveEsp32State.currentA.toFixed(4));
+    const powerWatts = Number(liveEsp32State.powerW.toFixed(2));
+    const pf =
+      rawPf !== undefined && Number.isFinite(Number(rawPf))
+        ? Number(Number(rawPf).toFixed(2))
+        : powerWatts > 0 && voltage > 0 && currentAmp > 0
+        ? Math.min(1, Number((powerWatts / (voltage * currentAmp)).toFixed(2)))
+        : 0.96;
+    const freq =
+      rawFreq !== undefined && Number.isFinite(Number(rawFreq))
+        ? Number(Number(rawFreq).toFixed(2))
+        : 50.0;
+
+    const elapsedMs = lastTelemetryPersistMs
+      ? Math.min(60000, Math.max(1000, nowMs - lastTelemetryPersistMs))
+      : 2000;
+    lastTelemetryPersistMs = nowMs;
+
+    const energyKwh =
+      rawEnergy !== undefined && Number.isFinite(Number(rawEnergy))
+        ? Number(Number(rawEnergy).toFixed(6))
+        : Number(((powerWatts * (elapsedMs / 3600000)) / 1000).toFixed(6));
+
+    const prev = db
+      .prepare(
+        `SELECT power_watts FROM energy_readings
+         WHERE device_id = ? AND reading_source = 'HARDWARE'
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(dev.device_id) as { power_watts: number } | undefined;
+
+    db.prepare(
+      `INSERT INTO energy_readings (
+        device_id, room_id, voltage, current_amp, power_watts, energy_kwh,
+        power_factor, frequency_hz, reading_source, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'HARDWARE', ?)`
+    ).run(dev.device_id, dev.room_id, voltage, currentAmp, powerWatts, energyKwh, pf, freq, nowIso);
+
+    const effectiveStatus: 'ON' | 'OFF' =
+      typeof body.relayOn === 'boolean' ? (body.relayOn ? 'ON' : 'OFF') : dev.current_status;
+    if (typeof body.relayOn === 'boolean') {
+      db.prepare(`UPDATE devices SET current_status = ? WHERE device_id = ?`).run(
+        effectiveStatus,
+        dev.device_id
+      );
+    }
+
+    // Avoid false voltage-drop anomaly when relay is OFF and load-side PZEM reads 0V
+    const evalVoltage = voltage === 0 && effectiveStatus === 'OFF' ? 230.0 : voltage;
+    const createdAnomalyIds = evaluateReadingForAnomalies({
+      room_id: dev.room_id,
+      room_number: dev.room_number,
+      device_id: dev.device_id,
+      device_status: effectiveStatus,
+      rated_wattage: dev.rated_wattage,
+      voltage: evalVoltage,
+      power_watts: powerWatts,
+      previous_power_watts: prev ? prev.power_watts : null,
+      reading_source: 'HARDWARE',
+      recorded_at: nowIso,
+    });
+
+    // If ESP32 flagged an explicit alert (e.g. custom threshold) and rule engine didn't already log one, store it with 60s cooldown
+    if (liveEsp32State.alert && createdAnomalyIds.length === 0) {
+      const cooldownCutoff = new Date(nowMs - 60 * 1000).toISOString();
+      const recentDuplicate = db
+        .prepare(
+          `SELECT id FROM anomaly_logs
+           WHERE device_id = ? AND anomaly_type = 'HIGH_POWER' AND status = 'Active' AND reading_source = 'HARDWARE' AND detected_at >= ?
+           LIMIT 1`
+        )
+        .get(dev.device_id, cooldownCutoff) as { id: number } | undefined;
+
+      if (!recentDuplicate) {
+        const alertTitle = `ESP32 Threshold Alert — ${dev.device_id}`;
+        const alertDescription =
+          liveEsp32State.message ||
+          `Measured ${powerWatts.toFixed(2)} W exceeded threshold ${liveEsp32State.thresholdW.toFixed(2)} W.`;
+
+        const anomalyRes = db
+          .prepare(
+            `INSERT INTO anomaly_logs (
+              anomaly_type, room_id, device_id, severity, measured_power_w,
+              expected_range_w, reading_source, description, status, detected_at
+            ) VALUES ('HIGH_POWER', ?, ?, 'High', ?, ?, 'HARDWARE', ?, 'Active', ?)`
+          )
+          .run(
+            dev.room_id,
+            dev.device_id,
+            powerWatts,
+            `0.0 – ${liveEsp32State.thresholdW.toFixed(1)} W`,
+            alertDescription,
+            nowIso
+          );
+
+        const anomalyId = Number(anomalyRes.lastInsertRowid);
+        db.prepare(
+          `INSERT INTO alerts (
+            anomaly_id, room_id, device_id, title, message, severity, reading_source, is_read, created_at
+          ) VALUES (?, ?, ?, ?, ?, 'High', 'HARDWARE', 0, ?)`
+        ).run(anomalyId, dev.room_id, dev.device_id, alertTitle, alertDescription, nowIso);
+      }
+    }
+  }
+
   db.prepare(
     `UPDATE hardware_status
      SET esp32_online = 1,
+         pzem_sensor_status = 'Online (PZEM-004T)',
+         relay_module_status = 'ESP32 GPIO Relay Ready',
          last_heartbeat = ?,
          updated_at = ?`
   ).run(nowIso, nowIso);
