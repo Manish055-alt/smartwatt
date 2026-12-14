@@ -1,0 +1,6 @@
+{
+  "name": "SmartWatt",
+  "description": "AIoT-based smart campus energy monitoring, threshold anomaly detection, electricity analytics, and remote appliance control system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
