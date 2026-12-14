@@ -223,6 +223,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             {hwStatus ? (
               <div className="flex flex-wrap items-center gap-4 text-sm font-mono tabular-nums">
                 <span>
+                  Voltage: <strong>{(hwStatus.voltageV ?? 0).toFixed(1)} V</strong>
+                </span>
+                <span>
+                  Current: <strong>{(hwStatus.currentA ?? 0).toFixed(3)} A</strong>
+                </span>
+                <span>
                   Power: <strong>{hwStatus.powerW.toFixed(2)} W</strong>
                 </span>
                 <span>

@@ -1793,6 +1793,149 @@ app.post('/api/hardware/readings', (req: Request, res: Response) => {
 });
 
 // ============================================================================
+// 9b. DIRECT CLOUD RELAY & LIVE TELEMETRY ENDPOINTS (ESP32 <-> RENDER <-> UI)
+// ============================================================================
+interface LiveEsp32Telemetry {
+  relayOn: boolean;
+  voltageV: number;
+  currentA: number;
+  powerW: number;
+  thresholdW: number;
+  alert: boolean;
+  message: string;
+  updatedAt: string | null;
+}
+
+const initialPrimaryDevice = db
+  .prepare(`SELECT current_status, rated_wattage FROM devices WHERE is_active = 1 ORDER BY relay_channel ASC LIMIT 1`)
+  .get() as { current_status: string; rated_wattage: number } | undefined;
+
+const liveEsp32State: LiveEsp32Telemetry = {
+  relayOn: initialPrimaryDevice ? initialPrimaryDevice.current_status === 'ON' : false,
+  voltageV: 0,
+  currentA: 0,
+  powerW: 0,
+  thresholdW: initialPrimaryDevice ? Number((initialPrimaryDevice.rated_wattage * 1.35).toFixed(2)) : 48.6,
+  alert: false,
+  message: 'Awaiting ESP32 telemetry...',
+  updatedAt: null,
+};
+
+function syncPrimaryDeviceRelay(relayOn: boolean, nowIso: string): void {
+  db.prepare(
+    `UPDATE devices
+     SET current_status = ?, last_seen = ?
+     WHERE device_id = (SELECT device_id FROM devices WHERE is_active = 1 ORDER BY relay_channel ASC LIMIT 1)`
+  ).run(relayOn ? 'ON' : 'OFF', nowIso);
+}
+
+// ESP32 Telemetry Push Endpoint (no auto-shutoff on alert)
+app.post('/api/telemetry', (req: Request, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const nowIso = toIsoNow();
+
+  const rawVoltage = body.voltageV ?? body.voltage;
+  const rawCurrent = body.currentA ?? body.current;
+  const rawPower = body.powerW ?? body.power;
+  const rawThreshold = body.thresholdW;
+
+  if (typeof body.relayOn === 'boolean') {
+    liveEsp32State.relayOn = body.relayOn;
+  }
+  if (rawVoltage !== undefined && Number.isFinite(Number(rawVoltage))) {
+    liveEsp32State.voltageV = Number(rawVoltage);
+  }
+  if (rawCurrent !== undefined && Number.isFinite(Number(rawCurrent))) {
+    liveEsp32State.currentA = Number(rawCurrent);
+  }
+  if (rawPower !== undefined && Number.isFinite(Number(rawPower))) {
+    liveEsp32State.powerW = Number(rawPower);
+  }
+  if (rawThreshold !== undefined && Number.isFinite(Number(rawThreshold))) {
+    liveEsp32State.thresholdW = Number(rawThreshold);
+  }
+
+  const thresholdExceeded = liveEsp32State.powerW > liveEsp32State.thresholdW;
+  liveEsp32State.alert = typeof body.alert === 'boolean' ? body.alert : thresholdExceeded;
+
+  if (typeof body.message === 'string') {
+    liveEsp32State.message = body.message;
+  } else if (liveEsp32State.alert) {
+    liveEsp32State.message = `Power ${liveEsp32State.powerW.toFixed(2)} W exceeded threshold ${liveEsp32State.thresholdW.toFixed(2)} W (Alert Only)`;
+  } else {
+    liveEsp32State.message = 'Normal operation';
+  }
+
+  liveEsp32State.updatedAt = nowIso;
+
+  db.prepare(
+    `UPDATE hardware_status
+     SET esp32_online = 1,
+         last_heartbeat = ?,
+         updated_at = ?`
+  ).run(nowIso, nowIso);
+
+  if (getOperatingMode() === 'HARDWARE') {
+    db.prepare(`UPDATE devices SET connection_status = 'Online', last_seen = ? WHERE is_active = 1`).run(nowIso);
+  }
+
+  res.status(200).json({ ok: true });
+});
+
+// Frontend Live Telemetry Poll Endpoint
+app.get('/api/telemetry', (_req: Request, res: Response) => {
+  res.status(200).json({ ok: true, ...liveEsp32State });
+});
+
+// ESP32 & UI Relay State Endpoint (supports optional ?state=on|off)
+app.get('/api/relay', (req: Request, res: Response) => {
+  const stateParam = typeof req.query.state === 'string' ? req.query.state.trim().toLowerCase() : '';
+  if (stateParam === 'on' || stateParam === 'off') {
+    const nowIso = toIsoNow();
+    liveEsp32State.relayOn = stateParam === 'on';
+    liveEsp32State.updatedAt = nowIso;
+    syncPrimaryDeviceRelay(liveEsp32State.relayOn, nowIso);
+  }
+
+  res.status(200).json({
+    ok: true,
+    state: liveEsp32State.relayOn ? 'on' : 'off',
+    ...liveEsp32State,
+  });
+});
+
+// UI Relay Toggle Endpoint
+app.post('/api/relay', (req: Request, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const stateStr = typeof body.state === 'string' ? body.state.trim().toLowerCase() : '';
+  let nextRelayOn: boolean | null = null;
+
+  if (typeof body.relayOn === 'boolean') {
+    nextRelayOn = body.relayOn;
+  } else if (stateStr === 'on') {
+    nextRelayOn = true;
+  } else if (stateStr === 'off') {
+    nextRelayOn = false;
+  }
+
+  if (nextRelayOn === null) {
+    res.status(400).json({ error: 'Provide relayOn (boolean) or state ("on" | "off").' });
+    return;
+  }
+
+  const nowIso = toIsoNow();
+  liveEsp32State.relayOn = nextRelayOn;
+  liveEsp32State.updatedAt = nowIso;
+  syncPrimaryDeviceRelay(liveEsp32State.relayOn, nowIso);
+
+  res.status(200).json({
+    ok: true,
+    state: liveEsp32State.relayOn ? 'on' : 'off',
+    ...liveEsp32State,
+  });
+});
+
+// ============================================================================
 // 10. SETTINGS, TARIFFS & BLUEPRINT FILES ROUTES
 // ============================================================================
 app.get('/api/settings', requireAuth, (req: AuthenticatedRequest, res: Response) => {

@@ -50,7 +50,7 @@ export function useEsp32Live(enabled: boolean): Esp32LiveState {
       setError(
         err instanceof Error
           ? err.message
-          : 'Unable to reach ESP32 at http://172.20.207.42'
+          : 'Unable to reach SmartWatt telemetry endpoint (/api/telemetry)'
       );
     } finally {
       setLoading(false);

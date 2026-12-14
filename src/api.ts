@@ -67,29 +67,34 @@ export function getCsvDownloadUrl(period: string, source: string): string {
   return `/api/reports/export.csv?${params.toString()}`;
 }
 
-export const ESP32_BASE_URL = 'http://10.161.216.42';
+export const ESP32_BASE_URL = '/api';
 
 export interface Esp32Status {
   relayOn: boolean;
+  voltageV?: number;
+  currentA?: number;
   powerW: number;
   thresholdW: number;
   alert: boolean;
   message: string;
+  updatedAt?: string | null;
 }
 
 export async function fetchEsp32Status(): Promise<Esp32Status> {
-  const res = await fetch(`${ESP32_BASE_URL}/status`, {
+  const res = await fetch(`${ESP32_BASE_URL}/telemetry`, {
     method: 'GET',
   });
   if (!res.ok) {
-    throw new Error(`ESP32 status request failed (${res.status})`);
+    throw new Error(`ESP32 telemetry request failed (${res.status})`);
   }
   return (await res.json()) as Esp32Status;
 }
 
 export async function setEsp32Relay(state: 'on' | 'off'): Promise<Esp32Status> {
-  const res = await fetch(`${ESP32_BASE_URL}/relay?state=${state}`, {
-    method: 'GET',
+  const res = await fetch(`${ESP32_BASE_URL}/relay`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ state }),
   });
   if (!res.ok) {
     throw new Error(`ESP32 relay request failed (${res.status})`);
